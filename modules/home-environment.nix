@@ -921,6 +921,7 @@ in
 
           ln -s ${config.home-files} $out/home-files
           ln -s ${config.home.internal.filePutterConfig} $out/putter.json
+          ln -s ${config.home-mutable-files} $out/home-mutable-files
           ln -s ${cfg.path} $out/home-path
 
           cp "$extraDependenciesPath" "$out/extra-dependencies"

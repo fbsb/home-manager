@@ -142,6 +142,26 @@ in
                 link.
               '';
             };
+
+            mutable = mkOption {
+              type = types.nullOr types.bool;
+              default = null;
+              description = ''
+                If `true`, the file (or directory, when `recursive = true`)
+                is **copied** into place instead of symlinked from the Nix
+                store. The copy is made user-writable so programs may freely
+                modify it at runtime.
+
+                Such modifications are *not* preserved: on every Home Manager
+                activation the file is overwritten with a fresh copy of the
+                source, and the `onChange` hook is always invoked. When the
+                file is removed from the configuration its copy is deleted
+                from the target location on the next activation.
+
+                If `null` (the default), inherits from
+                [](#opt-home.mutableFiles).
+              '';
+            };
           };
 
           config = {
