@@ -7,6 +7,10 @@
 
 let
 
+  # The effective per-file mutable flag: explicit value wins, otherwise the
+  # global default applies.
+  isMutable = f: if f.mutable != null then f.mutable else config.home.mutableFiles;
+
   cfg =
     let
       allFiles = lib.attrValues config.home.file;
@@ -29,6 +33,9 @@ let
       sortedFiles = lib.lists.sortOn (f: lib.stringLength f.target) enabledFiles;
     in
     sortedFiles;
+
+  linkCfg = lib.filter (f: !isMutable f) cfg;
+  mutableCfg = lib.filter isMutable cfg;
 
   inherit (config.home) fileOverlapResolution homeDirectory;
 
@@ -65,6 +72,35 @@ in
       type = fileType "home.file" "{env}`HOME`" homeDirectory;
     };
 
+    home.mutableFiles = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Default value of [](#opt-home.file._name_.mutable) for any
+        `home.file` entry (including those declared through `xdg.configFile`,
+        `xdg.dataFile`, etc.) that does not set it explicitly.
+
+        When `true`, files are *copied* into place rather than symlinked from
+        the Nix store, so they can be modified at runtime. The copies are
+        overwritten on every Home Manager activation, so user edits are not
+        preserved.
+      '';
+    };
+
+    home.mutableFilesCopyCommand = lib.mkOption {
+      type = lib.types.enum [
+        "cp"
+        "rsync"
+      ];
+      default = "cp";
+      description = ''
+        Tool used to copy mutable files (see [](#opt-home.mutableFiles)) into
+        place during activation. `cp` uses `coreutils` (always available);
+        `rsync` is available when {var}`pkgs.rsync` is installed and may be
+        faster for large directory trees as it skips unchanged files.
+      '';
+    };
+
     home.fileOverlapResolution = lib.mkOption {
       type = lib.types.enum [
         "ignore"
@@ -92,6 +128,18 @@ in
       type = lib.types.package;
       internal = true;
       description = "Package to contain all home files";
+    };
+
+    home-mutable-files = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      description = ''
+        Package containing the "manifest" tree for mutable files. Each entry
+        in this tree mirrors the location it will be copied to in `$HOME`, and
+        is itself a symlink pointing to the canonical source path (a file or
+        directory in the Nix store). A sidecar `.metadata` file at the root
+        lists the executable flag for each entry.
+      '';
     };
   };
 
@@ -186,6 +234,9 @@ in
     # source and target generation.
     home.activation.linkGeneration = lib.hm.dag.entryAfter [ "writeBoundary" ] (
       let
+        copyCmd = config.home.mutableFilesCopyCommand;
+        rsyncBin = "${pkgs.rsync}/bin/rsync";
+
         link = pkgs.writeShellScript "link" ''
           ${config.lib.bash.initHomeManagerLib}
 
@@ -304,6 +355,64 @@ in
           done
         '';
 
+        copyMutable = pkgs.writeShellScript "copy-mutable" ''
+          ${config.lib.bash.initHomeManagerLib}
+
+          mutableManifest="$1"
+          metadataFile="$mutableManifest/.metadata"
+
+          [[ -e "$metadataFile" ]] || exit 0
+
+          while IFS=$'\t' read -r relativePath executable ; do
+            [[ -n "$relativePath" ]] || continue
+
+            source="$(readlink -e "$mutableManifest/$relativePath")"
+            targetPath="$HOME/$relativePath"
+
+            run mkdir -p $VERBOSE_ARG "$(dirname "$targetPath")"
+
+            # Always reset: remove any prior contents at the target.
+            if [[ -e "$targetPath" || -L "$targetPath" ]] ; then
+              run rm -rf $VERBOSE_ARG "$targetPath"
+            fi
+
+            if [[ -d "$source" ]] ; then
+              ${
+                if copyCmd == "rsync" then
+                  ''
+                    run mkdir -p $VERBOSE_ARG "$targetPath"
+                    run ${rsyncBin} -a --no-perms --chmod=Du+rwx,Fu+rw \
+                      "$source/" "$targetPath/" || exit 1
+                  ''
+                else
+                  ''
+                    run cp -RT --no-preserve=mode "$source" "$targetPath" || exit 1
+                    run chmod -R u+w "$targetPath"
+                  ''
+              }
+            else
+              ${
+                if copyCmd == "rsync" then
+                  ''
+                    run ${rsyncBin} -a --no-perms --chmod=u+rw \
+                      "$source" "$targetPath" || exit 1
+                  ''
+                else
+                  ''
+                    run cp --no-preserve=mode "$source" "$targetPath" || exit 1
+                    run chmod u+w "$targetPath"
+                  ''
+              }
+
+              if [[ "$executable" == "true" ]] ; then
+                run chmod +x "$targetPath"
+              elif [[ "$executable" == "false" ]] ; then
+                run chmod -x "$targetPath"
+              fi
+            fi
+          done < "$metadataFile"
+        '';
+
         cleanup = pkgs.writeShellScript "cleanup" ''
           ${config.lib.bash.initHomeManagerLib}
 
@@ -312,11 +421,19 @@ in
           homeFilePattern="$(readlink -e ${lib.escapeShellArg builtins.storeDir})/*-home-manager-files/*"
 
           newGenFiles="$1"
-          shift 1
+          newMutableManifest="$2"
+          shift 2
           for relativePath in "$@" ; do
             targetPath="$HOME/$relativePath"
             if [[ -e "$newGenFiles/$relativePath" ]] ; then
               verboseEcho "Checking $targetPath: exists"
+            elif [[ -n "$newMutableManifest" && -L "$newMutableManifest/$relativePath" ]] ; then
+              # Path moved from link-based to mutable in the new generation.
+              # The mutable copy step will recreate it; just drop the old link.
+              verboseEcho "Checking $targetPath: now mutable (deleting old link)"
+              if [[ -L "$targetPath" && "$(readlink "$targetPath")" == $homeFilePattern ]] ; then
+                run rm $VERBOSE_ARG "$targetPath"
+              fi
             elif [[ ! "$(readlink "$targetPath")" == $homeFilePattern ]] ; then
               warnEcho "Path '$targetPath' does not link into a Home Manager generation. Skipping delete."
             else
@@ -340,6 +457,47 @@ in
             fi
           done
         '';
+
+        cleanupMutable = pkgs.writeShellScript "cleanup-mutable" ''
+          ${config.lib.bash.initHomeManagerLib}
+
+          oldMutableManifest="$1"
+          newGenFiles="$2"
+          newMutableManifest="$3"
+          oldMetadata="$oldMutableManifest/.metadata"
+
+          [[ -e "$oldMetadata" ]] || exit 0
+
+          while IFS=$'\t' read -r relativePath _executable ; do
+            [[ -n "$relativePath" ]] || continue
+            targetPath="$HOME/$relativePath"
+
+            # If the path still exists in either the new link tree or the new
+            # mutable manifest, keep it: the link/copy step will refresh it.
+            if [[ -e "$newGenFiles/$relativePath" ]] ; then
+              verboseEcho "Checking mutable $targetPath: now linked"
+              continue
+            fi
+            if [[ -n "$newMutableManifest" && -L "$newMutableManifest/$relativePath" ]] ; then
+              verboseEcho "Checking mutable $targetPath: still mutable"
+              continue
+            fi
+
+            verboseEcho "Checking mutable $targetPath: gone (deleting)"
+            if [[ -e "$targetPath" || -L "$targetPath" ]] ; then
+              run rm -rf $VERBOSE_ARG "$targetPath"
+            fi
+
+            targetDir="$(dirname "$relativePath")"
+            if [[ "$targetDir" != "." ]] ; then
+              pushd "$HOME" > /dev/null
+              run rmdir $VERBOSE_ARG \
+                  -p --ignore-fail-on-non-empty \
+                  "$targetDir" 2>/dev/null || true
+              popd > /dev/null
+            fi
+          done < "$oldMetadata"
+        '';
       in
       ''
         function linkNewGen() {
@@ -351,6 +509,19 @@ in
             -exec bash ${link} "$newGenFiles" {} +
         }
 
+        function copyMutableNewGen() {
+          local newMutableManifest=""
+          if [[ -e "$newGenPath/home-mutable-files" ]] ; then
+            newMutableManifest="$(readlink -e "$newGenPath/home-mutable-files")"
+          fi
+          if [[ -z "$newMutableManifest" || ! -e "$newMutableManifest/.metadata" ]] ; then
+            return
+          fi
+
+          _i "Copying mutable files into %s" "$HOME"
+          bash ${copyMutable} "$newMutableManifest"
+        }
+
         function cleanOldGen() {
           if [[ ! -v oldGenPath || ! -e "$oldGenPath/home-files" ]] ; then
             return
@@ -358,19 +529,44 @@ in
 
           _i "Cleaning up orphan links from %s" "$HOME"
 
-          local newGenFiles oldGenFiles
+          local newGenFiles oldGenFiles newMutableManifest
           newGenFiles="$(readlink -e "$newGenPath/home-files")"
           oldGenFiles="$(readlink -e "$oldGenPath/home-files")"
+          newMutableManifest=""
+          if [[ -e "$newGenPath/home-mutable-files" ]] ; then
+            newMutableManifest="$(readlink -e "$newGenPath/home-mutable-files")"
+          fi
 
           # Apply the cleanup script on each leaf in the old
           # generation. The find command below will print the
           # relative path of the entry.
           find "$oldGenFiles" '(' -type f -or -type l ')' -printf '%P\0' \
-            | xargs -0 bash ${cleanup} "$newGenFiles"
+            | xargs -0 bash ${cleanup} "$newGenFiles" "$newMutableManifest"
+        }
+
+        function cleanOldMutable() {
+          if [[ ! -v oldGenPath || ! -e "$oldGenPath/home-mutable-files" ]] ; then
+            return
+          fi
+
+          _i "Cleaning up orphan mutable files from %s" "$HOME"
+
+          local oldMutableManifest newGenFiles newMutableManifest
+          oldMutableManifest="$(readlink -e "$oldGenPath/home-mutable-files")"
+          newGenFiles="$(readlink -e "$newGenPath/home-files")"
+          newMutableManifest=""
+          if [[ -e "$newGenPath/home-mutable-files" ]] ; then
+            newMutableManifest="$(readlink -e "$newGenPath/home-mutable-files")"
+          fi
+
+          bash ${cleanupMutable} \
+            "$oldMutableManifest" "$newGenFiles" "$newMutableManifest"
         }
 
         cleanOldGen
+        cleanOldMutable
         linkNewGen
+        copyMutableNewGen
       ''
     );
 
@@ -391,14 +587,23 @@ in
       + lib.concatMapStrings (
         v:
         let
-          sourceArg = lib.escapeShellArg (sourceStorePath v);
           targetArg = lib.escapeShellArg v.target;
         in
-        ''
-          _cmp ${sourceArg} ${homeDirArg}/${targetArg} \
-            && changedFiles[${targetArg}]=0 \
-            || changedFiles[${targetArg}]=1
-        ''
+        if isMutable v then
+          # Mutable files are always overwritten on activation, so always
+          # consider them changed and fire the onChange hook unconditionally.
+          ''
+            changedFiles[${targetArg}]=1
+          ''
+        else
+          let
+            sourceArg = lib.escapeShellArg (sourceStorePath v);
+          in
+          ''
+            _cmp ${sourceArg} ${homeDirArg}/${targetArg} \
+              && changedFiles[${targetArg}]=0 \
+              || changedFiles[${targetArg}]=1
+          ''
       ) (lib.filter (v: v.onChange != "") cfg)
       + ''
         unset -f _cmp
@@ -577,8 +782,41 @@ in
                   (toString v.ignorelinks)
                 ]
               }
-            '') cfg
+            '') linkCfg
           )
         );
+
+    # The mutable-files "manifest" tree: each declared mutable entry is a
+    # symbolic link at its target relative path inside `$out`, pointing to the
+    # canonical source (file or directory) in the Nix store. The sidecar
+    # `.metadata` file at the root records the executable flag per entry, used
+    # by the activation copy script.
+    home-mutable-files = pkgs.runCommandLocal "home-manager-mutable-files" { } (
+      ''
+        mkdir -p $out
+        touch $out/.metadata
+
+        insertMutable() {
+          local source="$1"
+          local relTarget="$2"
+          local executable="$3"
+
+          mkdir -p "$out/$(dirname "$relTarget")"
+          ln -s "$source" "$out/$relTarget"
+          printf '%s\t%s\n' "$relTarget" "$executable" >> $out/.metadata
+        }
+      ''
+      + lib.concatStrings (
+        map (v: ''
+          insertMutable ${
+            lib.escapeShellArgs [
+              (sourceStorePath v)
+              v.target
+              (if v.executable == null then "inherit" else toString v.executable)
+            ]
+          }
+        '') mutableCfg
+      )
+    );
   };
 }
